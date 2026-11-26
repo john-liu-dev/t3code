@@ -8,10 +8,12 @@ import * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRunti
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 
 import * as ServerConfig from "../config.ts";
+import * as ProcessLauncher from "./ProcessLauncher.ts";
 
 const ProcessIdentity = Schema.Struct({
   pid: Schema.Int.check(Schema.isBetween({ minimum: 2, maximum: Number.MAX_SAFE_INTEGER })),
@@ -45,6 +47,9 @@ const make = Effect.gen(function* () {
   const platform = yield* HostProcess.Platform;
   if (platform !== "linux") return { hasOtherLiveOwner: false };
   const { stateDir } = yield* ServerConfig.ServerConfig;
+  // Defaults to `{ currentPid: Effect.undefined }` when built outside `ProcessLauncher.layerServer`.
+  const processLauncher = yield* ProcessLauncher.ProcessLauncher;
+  const runSyncExit = Effect.runSyncExitWith(yield* Effect.context<never>());
   const directory = NodePath.join(stateDir, "provider-processes");
   const hostname = NodeOS.hostname();
   const boot = NodeFS.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
@@ -123,11 +128,26 @@ const make = Effect.gen(function* () {
     NodeFS.rmSync(recordPath, { force: true });
   }
 
+  // Verify the launcher itself is still a live child of this server so a recycled launcher PID cannot be trusted.
+  const activeLauncherPid = () => {
+    const exit = runSyncExit(processLauncher.currentPid);
+    return Exit.isSuccess(exit) ? exit.value : undefined;
+  };
+  const isOwnedParent = (ppid: number) => {
+    if (ppid === process.pid) return true;
+    const launcherPid = activeLauncherPid();
+    return (
+      launcherPid !== undefined &&
+      ppid === launcherPid &&
+      identity(launcherPid)?.ppid === process.pid
+    );
+  };
+
   return {
     hasOtherLiveOwner,
     register: (pid: number) => {
       const provider = identity(pid);
-      if (provider === undefined || provider.ppid !== process.pid) {
+      if (provider === undefined || !isOwnedParent(provider.ppid)) {
         throw new Error("Cannot identify spawned provider");
       }
       // A rename keeps startup from seeing a partial write. The child is gated
