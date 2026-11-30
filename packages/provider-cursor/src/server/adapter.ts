@@ -941,6 +941,12 @@ const CURSOR_POST_TURN_RETRY_ERRORS = new Set([
   "Agent turn stopped after repeated resume attempts made no progress",
   "Connection failed repeatedly",
 ]);
+// Cursor's internal SDK retry loop (`enableAgentRetries: true`) silently retries mid-stream
+// quota/truncation drops inside the same step without emitting `model-call-completed`. Once two
+// consecutive >=3m thinking attempts are confirmed unproductive by a third retry's `thinking-delta`
+// starting in the same step without output or tool calls, abort early so the checkpoint stays resumable.
+const STALLED_STEP_THINKING_MIN_MS = 3 * 60_000;
+const MAX_CONFIRMED_STALLED_STEP_THINKING_RETRIES = 2;
 
 interface ActiveCursorToolCall {
   readonly callId: string;
@@ -1002,6 +1008,14 @@ interface ActiveCursorTurn {
   finalized: boolean;
   /** The agent's latest turn ended and no new work has started since. */
   turnEnded: boolean;
+  /** Most recent `stepId` seen in `step-started`, so same-id retry restarts do not clear stall tracking. */
+  activeStepId: number | undefined;
+  /** True after a >=3m `thinking-completed` until either output/tool/completion arrives or a retry starts thinking again. */
+  pendingLongThinkingCompleted: boolean;
+  /** Consecutive >=3m thinking attempts in the current step proven unproductive by a subsequent retry starting. */
+  confirmedStalledThinkingRetries: number;
+  /** Set when repeated stalled mid-step retries trigger an early abort to preserve the checkpoint. */
+  stalledStepRetryFailure: OrchestrationV2ProviderFailure | undefined;
   readonly session: CursorAgentSdk.CursorAgentSdkSession;
   /** What Cursor billed for this run, summed over its turn-ended updates. */
   usage: CursorTurnUsage | undefined;
@@ -2416,8 +2430,13 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
           if (context.finalized) {
             return;
           }
+          const resetStalledThinking = () => {
+            context.pendingLongThinkingCompleted = false;
+            context.confirmedStalledThinkingRetries = 0;
+          };
           if (update.type === "turn-ended") {
             context.turnEnded = true;
+            resetStalledThinking();
             if (update.usage !== undefined) {
               context.usage = addCursorTurnUsage(context.usage, update.usage);
             }
@@ -2431,6 +2450,20 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
             update.type === "tool-call-delta"
           ) {
             context.turnEnded = false;
+            if (update.type === "step-started") {
+              if (context.activeStepId !== update.stepId) {
+                context.activeStepId = update.stepId;
+                resetStalledThinking();
+              }
+            } else if (
+              update.type === "user-message-appended" ||
+              update.type === "text-delta" ||
+              update.type === "tool-call-started"
+            ) {
+              resetStalledThinking();
+            }
+          } else if (update.type === "step-completed" || update.type === "model-call-completed") {
+            resetStalledThinking();
           }
           switch (update.type) {
             case "text-delta":
@@ -2450,6 +2483,43 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
               yield* emitAssistant(parentTarget(context), context.assistant.current, false);
               return;
             case "thinking-delta":
+              if (context.pendingLongThinkingCompleted) {
+                context.pendingLongThinkingCompleted = false;
+                context.confirmedStalledThinkingRetries += 1;
+                if (
+                  context.confirmedStalledThinkingRetries >=
+                    MAX_CONFIRMED_STALLED_STEP_THINKING_RETRIES &&
+                  context.stalledStepRetryFailure === undefined &&
+                  !context.interrupted
+                ) {
+                  const failure = makeProviderFailure({
+                    class: "usage_limit",
+                    code: "resource_exhausted",
+                    retryable: true,
+                    message:
+                      "Cursor stopped after repeated stalled thinking retries in the same step ([resource_exhausted]). Click Resume to continue from the last checkpoint, split large file writes, or switch models.",
+                  });
+                  context.stalledStepRetryFailure = failure;
+                  yield* Effect.logWarning("orchestration-v2.cursor-stalled-step-retry-aborted", {
+                    providerSessionId: input.providerSessionId,
+                    providerThreadId: context.input.providerThread.id,
+                    providerTurnId: context.providerTurnId,
+                    confirmedRetries: context.confirmedStalledThinkingRetries,
+                  });
+                  yield* Effect.forkIn(
+                    Effect.gen(function* () {
+                      yield* Effect.forkIn(context.run.cancel.pipe(Effect.ignore), sessionScope);
+                      const settled = yield* Deferred.await(context.completed).pipe(
+                        Effect.timeoutOption("10 seconds"),
+                      );
+                      if (Option.isNone(settled) && !context.interrupted) {
+                        yield* finalizeTurn({ context, status: "failed", failure });
+                      }
+                    }),
+                    sessionScope,
+                  );
+                }
+              }
               yield* completeAssistant(context);
               yield* appendTextSegment({
                 context,
@@ -2461,6 +2531,11 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
               return;
             case "thinking-completed":
               yield* completeReasoning(context);
+              if ((update.thinkingDurationMs ?? 0) >= STALLED_STEP_THINKING_MIN_MS) {
+                context.pendingLongThinkingCompleted = true;
+              } else {
+                resetStalledThinking();
+              }
               return;
             case "tool-call-started":
             case "partial-tool-call":
@@ -2738,7 +2813,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
             case "finished":
               return "completed";
             case "cancelled":
-              return "cancelled";
+              return context.stalledStepRetryFailure !== undefined ? "failed" : "cancelled";
             case "error":
               return isResumeFailureAfterTurnEnded(context, result) ? "completed" : "failed";
           }
@@ -3137,6 +3212,10 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
               interrupted: false,
               finalized: false,
               turnEnded: false,
+              activeStepId: undefined,
+              pendingLongThinkingCompleted: false,
+              confirmedStalledThinkingRetries: 0,
+              stalledStepRetryFailure: undefined,
               session: agent.session,
               usage: undefined,
             };
@@ -3196,25 +3275,39 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
                     const transportFailure = context.assistantReply.failure;
                     const status =
                       transportFailure === undefined ? terminalStatus(context, result) : "failed";
+                    const runErrorClass = CursorAgentSdk.isCursorUsageLimitError(result.error)
+                      ? "usage_limit"
+                      : CursorAgentSdk.isCursorTransportError(result.error)
+                        ? "transport_error"
+                        : "provider_error";
                     yield* finalizeTurn({
                       context,
                       status,
                       ...(status === "failed"
                         ? {
                             failure:
-                              transportFailure === undefined
+                              transportFailure !== undefined
                                 ? makeProviderFailure({
-                                    cause: result.error,
-                                    // makeProviderFailure never reads a cause's own text.
-                                    message: result.error?.message,
-                                    class: CursorAgentSdk.isCursorUsageLimitError(result.error)
-                                      ? "usage_limit"
-                                      : "provider_error",
-                                  })
-                                : makeProviderFailure({
                                     message: transportFailure,
                                     class: "transport_error",
-                                  }),
+                                    retryable: true,
+                                  })
+                                : context.stalledStepRetryFailure !== undefined &&
+                                    !CursorAgentSdk.isCursorUsageLimitError(result.error)
+                                  ? context.stalledStepRetryFailure
+                                  : makeProviderFailure({
+                                      cause: result.error,
+                                      // makeProviderFailure never reads a cause's own text.
+                                      message:
+                                        CursorAgentSdk.formatCursorRunErrorMessage(result.error) ??
+                                        result.error?.message,
+                                      code: CursorAgentSdk.extractCursorErrorCode(result.error),
+                                      class: runErrorClass,
+                                      ...(runErrorClass === "usage_limit" ||
+                                      runErrorClass === "transport_error"
+                                        ? { retryable: true }
+                                        : {}),
+                                    }),
                           }
                         : {}),
                     });
@@ -3224,21 +3317,26 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
               Effect.catch((cause) =>
                 Effect.gen(function* () {
                   if (context !== null) {
+                    const caughtClass = CursorAgentSdk.isCursorUsageLimitError(cause)
+                      ? "usage_limit"
+                      : "transport_error";
                     yield* finalizeTurn({
                       context,
                       status: context.interrupted ? "interrupted" : "failed",
                       ...(context.interrupted
                         ? {}
                         : {
-                            failure: makeProviderFailure({
-                              cause,
-                              message: CursorAgentSdk.isCursorAgentSdkRunnerError(cause)
-                                ? CursorAgentSdk.cursorSdkFailureMessage(cause)
-                                : undefined,
-                              class: CursorAgentSdk.isCursorUsageLimitError(cause)
-                                ? "usage_limit"
-                                : "transport_error",
-                            }),
+                            failure:
+                              context.stalledStepRetryFailure ??
+                              makeProviderFailure({
+                                cause,
+                                message: CursorAgentSdk.isCursorAgentSdkRunnerError(cause)
+                                  ? CursorAgentSdk.cursorSdkFailureMessage(cause)
+                                  : undefined,
+                                code: CursorAgentSdk.extractCursorErrorCode(cause),
+                                class: caughtClass,
+                                ...(caughtClass === "usage_limit" ? { retryable: true } : {}),
+                              }),
                           }),
                     });
                   }
@@ -3516,7 +3614,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
                 });
               }
               context.interrupted = true;
-              yield* context.run.cancel;
+              yield* context.run.cancel.pipe(Effect.timeoutOption("5 seconds"));
               const stopped = yield* Deferred.await(context.completed).pipe(
                 Effect.timeoutOption("10 seconds"),
               );

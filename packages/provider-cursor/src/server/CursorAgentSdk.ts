@@ -51,33 +51,147 @@ export function cursorSdkFailureMessage(error: CursorAgentSdkRunnerError): strin
     : `Cursor Agent SDK ${error.method} failed: ${reason}`;
 }
 
-// The SDK maps backend details to codes like PRO_USER_USAGE_LIMIT or RATE_LIMITED, without a status.
+const GENERIC_SDK_ERROR_CODES = new Set(["", "error", "unknown"]);
+const MAX_CURSOR_ERROR_CAUSE_DEPTH = 8;
+
+// ConnectRPC / gRPC numeric status codes carried on `ConnectError.code`.
+const CONNECT_ERROR_CODE_NAMES: Readonly<Record<number, string>> = {
+  1: "canceled",
+  2: "unknown",
+  3: "invalid_argument",
+  4: "deadline_exceeded",
+  5: "not_found",
+  6: "already_exists",
+  7: "permission_denied",
+  8: "resource_exhausted",
+  9: "failed_precondition",
+  10: "aborted",
+  11: "out_of_range",
+  12: "unimplemented",
+  13: "internal",
+  14: "unavailable",
+  15: "data_loss",
+  16: "unauthenticated",
+};
+
+const CONNECT_BRACKETED_CODE = /^(?:(?:Error|ConnectError):\s*)*\[([a-z][a-z0-9_]*)\](?:\s|$)/i;
+const BARE_CONNECT_PLACEHOLDER_MESSAGE = /^\[([a-z][a-z0-9_]*)\](?:\s*Error)?$/i;
+
+// The SDK maps backend details to codes like PRO_USER_USAGE_LIMIT or RATE_LIMITED, without a status,
+// while ConnectRPC streams surface gRPC status 8 as `[resource_exhausted] Error` without a string `.code`.
 const CURSOR_USAGE_LIMIT_CODE =
   /^(?:resource_exhausted|rate_limited(?:_changeable)?|\w*_usage_limit|\w*_rate_limit(?:_exceeded)?)$/i;
+const CURSOR_TRANSPORT_ERROR_CODES = new Set(["unavailable", "deadline_exceeded", "aborted"]);
 
-export function isCursorUsageLimitError(cause: unknown): boolean {
-  const error = isCursorAgentSdkRunnerError(cause) ? cause.cause : cause;
-  if (typeof error !== "object" || error === null) return false;
-  const code = Reflect.get(error, "code");
-  return (
-    Reflect.get(error, "name") === "RateLimitError" ||
-    Reflect.get(error, "status") === 429 ||
-    (typeof code === "string" && CURSOR_USAGE_LIMIT_CODE.test(code))
-  );
+export function connectErrorCodeToString(code: number): string | undefined {
+  return Number.isInteger(code) ? CONNECT_ERROR_CODE_NAMES[code] : undefined;
 }
 
-const GENERIC_SDK_ERROR_CODES = new Set(["", "error", "unknown"]);
+function extractSingleCursorErrorCode(error: object): string | undefined {
+  const rawCode = Reflect.get(error, "code");
+  if (typeof rawCode === "string") {
+    const trimmed = rawCode.trim();
+    if (!GENERIC_SDK_ERROR_CODES.has(trimmed.toLowerCase())) {
+      return trimmed;
+    }
+  } else if (typeof rawCode === "number" && Reflect.get(error, "name") === "ConnectError") {
+    const mapped = connectErrorCodeToString(rawCode);
+    if (mapped !== undefined && !GENERIC_SDK_ERROR_CODES.has(mapped)) {
+      return mapped;
+    }
+  }
+  const rawMessage = Reflect.get(error, "message");
+  if (typeof rawMessage === "string") {
+    const match = CONNECT_BRACKETED_CODE.exec(rawMessage.trim());
+    const bracketed = match?.[1]?.toLowerCase();
+    if (bracketed !== undefined && !GENERIC_SDK_ERROR_CODES.has(bracketed)) {
+      return bracketed;
+    }
+  }
+  return undefined;
+}
+
+export function extractCursorErrorCode(cause: unknown): string | undefined {
+  let current = isCursorAgentSdkRunnerError(cause) ? cause.cause : cause;
+  const seen = new Set<object>();
+  let depth = 0;
+
+  while (
+    typeof current === "object" &&
+    current !== null &&
+    !seen.has(current) &&
+    depth < MAX_CURSOR_ERROR_CAUSE_DEPTH
+  ) {
+    const code = extractSingleCursorErrorCode(current);
+    if (code !== undefined) return code;
+    seen.add(current);
+    current = Reflect.get(current, "cause");
+    depth += 1;
+  }
+  return undefined;
+}
+
+export function isCursorUsageLimitError(cause: unknown): boolean {
+  let current = isCursorAgentSdkRunnerError(cause) ? cause.cause : cause;
+  const seen = new Set<object>();
+  let depth = 0;
+
+  while (
+    typeof current === "object" &&
+    current !== null &&
+    !seen.has(current) &&
+    depth < MAX_CURSOR_ERROR_CAUSE_DEPTH
+  ) {
+    const code = extractSingleCursorErrorCode(current);
+    if (
+      Reflect.get(current, "name") === "RateLimitError" ||
+      Reflect.get(current, "status") === 429 ||
+      (code !== undefined && CURSOR_USAGE_LIMIT_CODE.test(code))
+    ) {
+      return true;
+    }
+    seen.add(current);
+    current = Reflect.get(current, "cause");
+    depth += 1;
+  }
+  return false;
+}
+
+export function isCursorTransportError(cause: unknown): boolean {
+  if (isCursorCancellationError(cause)) return false;
+  const code = extractCursorErrorCode(cause)?.toLowerCase();
+  return code !== undefined && CURSOR_TRANSPORT_ERROR_CODES.has(code);
+}
+
+export function formatCursorRunErrorMessage(cause: unknown): string | undefined {
+  const error = isCursorAgentSdkRunnerError(cause) ? cause.cause : cause;
+  if (typeof error !== "object" || error === null) return undefined;
+  const rawMessage = Reflect.get(error, "message");
+  if (typeof rawMessage !== "string") return undefined;
+  const trimmed = rawMessage.trim();
+  if (trimmed.length === 0) return undefined;
+  const bareMatch = BARE_CONNECT_PLACEHOLDER_MESSAGE.exec(trimmed);
+  if (bareMatch !== null) {
+    const code = bareMatch[1]?.toLowerCase() ?? "error";
+    if (CURSOR_USAGE_LIMIT_CODE.test(code)) {
+      return `Cursor model rate or stream quota exhausted ([${code}]). Click Resume to continue from the last checkpoint, split large file writes, or switch models.`;
+    }
+    if (CURSOR_TRANSPORT_ERROR_CODES.has(code)) {
+      return `Cursor model service temporarily unavailable ([${code}]). Retry or resume the turn.`;
+    }
+  }
+  return rawMessage;
+}
 
 function sdkErrorReason(cause: unknown): string | undefined {
   if (!(cause instanceof Error)) return undefined;
-  const message = cause.message.trim();
+  const formatted = formatCursorRunErrorMessage(cause);
+  const message = (formatted ?? cause.message).trim();
   if (message.length === 0) return undefined;
-  const code = Reflect.get(cause, "code");
+  const code = extractSingleCursorErrorCode(cause);
   const status = Reflect.get(cause, "status");
   const details = [
-    ...(typeof code === "string" && !GENERIC_SDK_ERROR_CODES.has(code) && !message.includes(code)
-      ? [code]
-      : []),
+    ...(code !== undefined && !message.toLowerCase().includes(code.toLowerCase()) ? [code] : []),
     ...(typeof status === "number" ? [`HTTP ${status}`] : []),
   ];
   return details.length === 0 ? message : `${message} (${details.join(", ")})`;

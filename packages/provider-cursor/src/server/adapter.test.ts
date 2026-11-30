@@ -23,6 +23,7 @@ import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as ChildProcess from "effect/process/ChildProcess";
 import { spawnAndCollect } from "@t3tools/provider-core/server/snapshotProbe";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -31,6 +32,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import { vi } from "vite-plus/test";
 
 import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
@@ -335,7 +337,45 @@ describe("CursorAdapterV2", () => {
         status: "error" as const,
         error: { message: "You've hit your usage limit", code: "PRO_USER_USAGE_LIMIT" },
       }),
-      failure: { class: "usage_limit", message: "You've hit your usage limit" },
+      failure: {
+        class: "usage_limit",
+        code: "PRO_USER_USAGE_LIMIT",
+        message: "You've hit your usage limit",
+      },
+    },
+    {
+      reason: "a ConnectRPC [resource_exhausted] Error without an explicit string code",
+      wait: Effect.succeed({
+        id: "native-cursor-run",
+        requestId: "native-request",
+        status: "error" as const,
+        error: { name: "Error", message: "[resource_exhausted] Error" },
+        model: { id: "gemini-4-carbon" },
+        durationMs: 1,
+      }),
+      failure: {
+        class: "usage_limit",
+        code: "resource_exhausted",
+        message:
+          "Cursor model rate or stream quota exhausted ([resource_exhausted]). Click Resume to continue from the last checkpoint, split large file writes, or switch models.",
+      },
+    },
+    {
+      reason: "a ConnectRPC [unavailable] Error without an explicit string code",
+      wait: Effect.succeed({
+        id: "native-cursor-run",
+        requestId: "native-request",
+        status: "error" as const,
+        error: { name: "Error", message: "[unavailable] Error" },
+        model: { id: "gemini-4-carbon" },
+        durationMs: 1,
+      }),
+      failure: {
+        class: "transport_error",
+        code: "unavailable",
+        message:
+          "Cursor model service temporarily unavailable ([unavailable]). Retry or resume the turn.",
+      },
     },
     {
       reason: "the error Cursor's run ended with",
@@ -628,6 +668,9 @@ describe("CursorAdapterV2", () => {
       assert.equal(terminal?.status, failure === null ? "completed" : "failed");
       assert.equal(terminal?.failure?.class, failure?.class);
       assert.equal(terminal?.failure?.message, failure?.message);
+      if (failure !== null && "code" in failure && failure.code !== undefined) {
+        assert.equal(terminal?.failure?.code, failure.code);
+      }
       if (answers !== undefined) {
         assert.deepEqual(
           events.flatMap((event) =>
@@ -3537,6 +3580,366 @@ describe("CursorAdapterV2", () => {
     assert.isFalse(CursorAgentSdk.isCursorCancellationError(new Error("request failed")));
     assert.isFalse(CursorAgentSdk.isCursorCancellationError(null));
   });
+
+  it.effect(
+    "aborts confirmed stalled multi-minute thinking retries on live deltas while preserving healthy retries, finishes, interrupts, and hung-cancel timeouts",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const workspace = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "cursor-v2-stalled-retry-",
+        });
+        type MockRunOutcome =
+          | { readonly status: "finished"; readonly result?: string }
+          | { readonly status: "cancelled" }
+          | {
+              readonly status: "error";
+              readonly error: { readonly message: string; readonly code?: string };
+            };
+        let cancelCalls = 0;
+        let cancelBehavior:
+          | "resolve-cancelled"
+          | "resolve-abort-error"
+          | "resolve-finished"
+          | "hang"
+          | "reject-wait" = "resolve-cancelled";
+        let activeOnDelta: ((update: InteractionUpdate) => Effect.Effect<void, never>) | undefined;
+        let activeWait:
+          | Deferred.Deferred<MockRunOutcome, CursorAgentSdk.CursorAgentSdkRunnerError>
+          | undefined;
+
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const instanceId = ProviderInstanceId.make("cursor");
+        const threadId = ThreadId.make("cursor-stalled-retry-thread");
+        const modelSelection = { instanceId, model: "gemini-4-carbon" };
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: workspace,
+        });
+        const adapter = yield* makeCursorAdapterV2({
+          instanceId,
+          environment: { HOME: workspace },
+        }).pipe(
+          Effect.provideService(CursorAgentSdk.CursorAgentSdkRunner, {
+            assertComplete: Effect.void,
+            open: () =>
+              Effect.succeed({
+                agentId: "native-cursor-stalled",
+                listMessages: Effect.succeed([]),
+                close: Effect.void,
+                send: (input) =>
+                  Effect.gen(function* () {
+                    activeOnDelta = input.onDelta as typeof activeOnDelta;
+                    const waitDeferred = yield* Deferred.make<
+                      MockRunOutcome,
+                      CursorAgentSdk.CursorAgentSdkRunnerError
+                    >();
+                    activeWait = waitDeferred;
+                    return {
+                      agentId: "native-cursor-stalled",
+                      runId: "run-live",
+                      wait: Deferred.await(waitDeferred).pipe(
+                        Effect.map((outcome) => ({
+                          id: "run-live",
+                          requestId: "req-live",
+                          model: { id: "gemini-4-carbon" },
+                          durationMs: 1,
+                          ...outcome,
+                        })),
+                      ),
+                      cancel: Effect.gen(function* () {
+                        cancelCalls += 1;
+                        switch (cancelBehavior) {
+                          case "resolve-cancelled":
+                            yield* Deferred.succeed(waitDeferred, { status: "cancelled" });
+                            return;
+                          case "resolve-abort-error":
+                            yield* Deferred.succeed(waitDeferred, {
+                              status: "error",
+                              error: { message: "[canceled] operation canceled" },
+                            });
+                            return;
+                          case "resolve-finished":
+                            yield* Deferred.succeed(waitDeferred, {
+                              status: "finished",
+                              result: "Delivered just in time.",
+                            });
+                            return;
+                          case "reject-wait":
+                            yield* Deferred.fail(
+                              waitDeferred,
+                              new CursorAgentSdk.CursorAgentSdkRunnerError({
+                                method: "run.wait",
+                                cause: new Error("stream closed on cancel"),
+                              }),
+                            );
+                            return;
+                          case "hang":
+                            return yield* Effect.never;
+                        }
+                      }),
+                    };
+                  }),
+              }),
+          }),
+          Effect.provide(TestProviderHost.layer({ cwd: workspace })),
+        );
+        const runtime = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("cursor-stalled-session"),
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerThread = yield* runtime.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const now = yield* DateTime.now;
+        const baseAppThread = {
+          id: threadId,
+          projectId: ProjectId.make("cursor-stalled-project"),
+          createdBy: "user" as const,
+          creationSource: "web" as const,
+          title: "Stalled retry check",
+          providerInstanceId: instanceId,
+          modelSelection,
+          runtimeMode: "full-access" as const,
+          interactionMode: "default" as const,
+          branch: null,
+          worktreePath: null,
+          activeProviderThreadId: providerThread.id,
+          lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+          forkedFrom: null,
+          createdAt: now,
+          updatedAt: now,
+          archivedAt: null,
+          settledOverride: null,
+          settledAt: null,
+          lastVisitedAt: null,
+          deletedAt: null,
+        };
+
+        const emitLive = (updates: ReadonlyArray<InteractionUpdate>) =>
+          Effect.gen(function* () {
+            for (const u of updates) {
+              yield* activeOnDelta!(u);
+            }
+          });
+
+        const startNextRun = (ordinal: number) =>
+          runtime.startTurn({
+            threadId,
+            providerThread,
+            modelSelection,
+            runtimePolicy,
+            runId: RunId.make(`run-${ordinal}`),
+            runOrdinal: ordinal,
+            providerTurnOrdinal: ordinal,
+            attemptId: RunAttemptId.make(`attempt-${ordinal}`),
+            rootNodeId: NodeId.make(`root-${ordinal}`),
+            appThread: baseAppThread,
+            message: {
+              messageId: MessageId.make(`msg-${ordinal}`),
+              createdBy: "user",
+              creationSource: "web",
+              text: `prompt-${ordinal}`,
+              attachments: [],
+            },
+          });
+
+        const collectTerminal = runtime.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runCollect,
+          Effect.map((events) => events.find((e) => e.type === "turn.terminal")),
+        );
+
+        // 1. Healthy second retry (>=3m attempt 1 fails, attempt 2 thinks >=3m then produces text-delta) +
+        //    mid-step text-delta reset + short thinking reset + nested subagent >=3m thinking must NOT trip!
+        cancelCalls = 0;
+        const collect1 = yield* Effect.forkChild(collectTerminal);
+        yield* startNextRun(1);
+        yield* emitLive([
+          { type: "step-started", stepId: 9 },
+          { type: "thinking-delta", text: "Attempt 1..." },
+          { type: "thinking-completed", thinkingDurationMs: 348_886 },
+          // Attempt 2 starts (1 confirmed unproductive retry), thinks >=3m, then succeeds with text-delta!
+          { type: "thinking-delta", text: "Attempt 2..." },
+          { type: "thinking-completed", thinkingDurationMs: 330_722 },
+          { type: "text-delta", text: "Healthy answer after retry." },
+          // Another long thought in same step after text-delta, then short thought, then long thought:
+          { type: "thinking-delta", text: "Follow-up long thought..." },
+          { type: "thinking-completed", thinkingDurationMs: 200_000 },
+          { type: "thinking-delta", text: "Short thought clears consecutive chain." },
+          { type: "thinking-completed", thinkingDurationMs: 500 },
+          { type: "thinking-delta", text: "Another long thought..." },
+          { type: "thinking-completed", thinkingDurationMs: 200_000 },
+          // Nested subagent long thinking inside tool-call-delta must not count against parent:
+          {
+            type: "tool-call-started",
+            callId: "sub-1",
+            modelCallId: "m-sub",
+            toolCall: {
+              type: "task",
+              args: { description: "sub", prompt: "check", subagentType: { kind: "explore" } },
+            },
+          },
+          {
+            type: "tool-call-delta",
+            callId: "sub-1",
+            modelCallId: "m-sub",
+            toolCall: {
+              type: "task",
+              args: { description: "sub", prompt: "check", subagentType: { kind: "explore" } },
+            },
+            taskUpdate: { type: "thinking-completed", thinkingDurationMs: 400_000 },
+          } as never,
+          {
+            type: "tool-call-delta",
+            callId: "sub-1",
+            modelCallId: "m-sub",
+            toolCall: {
+              type: "task",
+              args: { description: "sub", prompt: "check", subagentType: { kind: "explore" } },
+            },
+            taskUpdate: { type: "thinking-completed", thinkingDurationMs: 400_000 },
+          } as never,
+          { type: "turn-ended" },
+        ]);
+        yield* Deferred.succeed(activeWait!, { status: "finished" });
+        const term1 = yield* Fiber.join(collect1);
+        assert.equal(cancelCalls, 0);
+        assert.equal(term1?.status, "completed");
+
+        // 2. Real incident fixture (same-stepId re-emission + truncated partial-tool-call + 3rd attempt thinking-delta):
+        //    trips on attempt 3's first thinking-delta and classifies abort-shaped error as usage_limit!
+        cancelCalls = 0;
+        cancelBehavior = "resolve-abort-error";
+        const collect2 = yield* Effect.forkChild(collectTerminal);
+        yield* startNextRun(2);
+        yield* emitLive([
+          { type: "step-started", stepId: 9 },
+          { type: "thinking-delta", text: "Detecting Regex Flaws..." },
+          { type: "thinking-completed", thinkingDurationMs: 348_886 },
+          { type: "step-started", stepId: 9 },
+          { type: "thinking-delta", text: "Finding Code Restrictions..." },
+          {
+            type: "partial-tool-call",
+            callId: "truncated-write",
+            modelCallId: "m-trunc",
+            toolCall: { type: "write", args: { path: "/tmp/out.html", fileText: "<html>..." } },
+            argsTextDelta: "<html>...",
+          } as never,
+          { type: "thinking-completed", thinkingDurationMs: 330_722 },
+          { type: "thinking-delta", text: "Discovering Critical Bugs..." },
+        ]);
+        const term2 = yield* Fiber.join(collect2);
+        assert.equal(cancelCalls, 1);
+        assert.equal(term2?.status, "failed");
+        if (term2?.status === "failed") {
+          assert.equal(term2.failure.class, "usage_limit");
+          assert.equal(term2.failure.code, "resource_exhausted");
+          assert.equal(term2.failure.retryable, true);
+        }
+
+        // 3. Race: if the run finishes right before cancel lands, `finished` wins and completes!
+        cancelCalls = 0;
+        cancelBehavior = "resolve-finished";
+        const collect3 = yield* Effect.forkChild(collectTerminal);
+        yield* startNextRun(3);
+        yield* emitLive([
+          { type: "step-started", stepId: 9 },
+          { type: "thinking-delta", text: "Attempt 1..." },
+          { type: "thinking-completed", thinkingDurationMs: 200_000 },
+          { type: "thinking-delta", text: "Attempt 2..." },
+          { type: "thinking-completed", thinkingDurationMs: 200_000 },
+          { type: "thinking-delta", text: "Attempt 3..." },
+        ]);
+        const term3 = yield* Fiber.join(collect3);
+        assert.equal(cancelCalls, 1);
+        assert.equal(term3?.status, "completed");
+
+        // 4. Rejecting `run.wait` on cancel (Effect.catch path) still preserves usage_limit!
+        cancelCalls = 0;
+        cancelBehavior = "reject-wait";
+        const collect4 = yield* Effect.forkChild(collectTerminal);
+        yield* startNextRun(4);
+        yield* emitLive([
+          { type: "step-started", stepId: 9 },
+          { type: "thinking-delta", text: "Attempt 1..." },
+          { type: "thinking-completed", thinkingDurationMs: 200_000 },
+          { type: "thinking-delta", text: "Attempt 2..." },
+          { type: "thinking-completed", thinkingDurationMs: 200_000 },
+          { type: "thinking-delta", text: "Attempt 3..." },
+        ]);
+        const term4 = yield* Fiber.join(collect4);
+        assert.equal(term4?.status, "failed");
+        if (term4?.status === "failed") {
+          assert.equal(term4.failure.class, "usage_limit");
+          assert.equal(term4.failure.code, "resource_exhausted");
+        }
+
+        // 5. Hung cancel & hung wait: 10-second fallback timer finalizes as usage_limit via TestClock!
+        cancelCalls = 0;
+        cancelBehavior = "hang";
+        const collect5 = yield* Effect.forkChild(collectTerminal);
+        yield* startNextRun(5);
+        yield* emitLive([
+          { type: "step-started", stepId: 9 },
+          { type: "thinking-delta", text: "Attempt 1..." },
+          { type: "thinking-completed", thinkingDurationMs: 200_000 },
+          { type: "thinking-delta", text: "Attempt 2..." },
+          { type: "thinking-completed", thinkingDurationMs: 200_000 },
+          { type: "thinking-delta", text: "Attempt 3..." },
+        ]);
+        yield* Effect.yieldNow;
+        yield* TestClock.adjust("10 seconds");
+        const term5 = yield* Fiber.join(collect5);
+        assert.equal(cancelCalls, 1);
+        assert.equal(term5?.status, "failed");
+        if (term5?.status === "failed") {
+          assert.equal(term5.failure.class, "usage_limit");
+          assert.equal(term5.failure.code, "resource_exhausted");
+        }
+
+        // 6. User `interruptTurn` during the breaker window wins and ends as `interrupted`!
+        cancelCalls = 0;
+        cancelBehavior = "hang";
+        const collect6 = yield* Effect.forkChild(collectTerminal);
+        yield* startNextRun(6);
+        yield* emitLive([
+          { type: "step-started", stepId: 9 },
+          { type: "thinking-delta", text: "Attempt 1..." },
+          { type: "thinking-completed", thinkingDurationMs: 200_000 },
+          { type: "thinking-delta", text: "Attempt 2..." },
+          { type: "thinking-completed", thinkingDurationMs: 200_000 },
+          { type: "thinking-delta", text: "Attempt 3..." },
+        ]);
+        yield* Effect.yieldNow;
+        const interruptFiber = yield* Effect.forkChild(
+          runtime.interruptTurn({
+            providerThread,
+            providerTurnId: idAllocator.derive.providerTurn({
+              driver: CursorAgentSdk.CURSOR_PROVIDER,
+              nativeTurnId: "run-live",
+            }),
+          }),
+        );
+        yield* Effect.yieldNow;
+        yield* TestClock.adjust("5 seconds");
+        yield* Effect.yieldNow;
+        yield* TestClock.adjust("10 seconds");
+        yield* Fiber.join(interruptFiber);
+        const term6 = yield* Fiber.join(collect6);
+        assert.equal(term6?.status, "interrupted");
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(NodeServices.layer, IdAllocator.layer, McpProviderSessions.layer),
+        ),
+      ),
+  );
 
   it.effect(
     "rewrites skills on live steers and returns a decline without waiting for completion",

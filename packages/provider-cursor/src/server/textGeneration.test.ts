@@ -333,6 +333,12 @@ describe("CursorTextGeneration", () => {
     },
     {
       status: "error",
+      error: { message: "[resource_exhausted] Error" },
+      detail:
+        "Cursor usage limit reached. Try again later or choose another text-generation provider.",
+    },
+    {
+      status: "error",
       error: { message: "Raw Cursor backend text", code: "internal" },
       detail: "Cursor SDK request finished with an error.",
     },

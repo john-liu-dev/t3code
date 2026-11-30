@@ -9,11 +9,12 @@ import type {
 } from "@cursor/sdk";
 import type { OrchestrationV2ProviderSession, ThreadId } from "@t3tools/contracts";
 
-import type {
-  CursorAgentSdkOpenInput,
-  CursorAgentSdkProtocolLogEvent,
-  CursorAgentSdkTextGenerateInput,
-  CursorContextUsage,
+import {
+  connectErrorCodeToString,
+  type CursorAgentSdkOpenInput,
+  type CursorAgentSdkProtocolLogEvent,
+  type CursorAgentSdkTextGenerateInput,
+  type CursorContextUsage,
 } from "./CursorAgentSdk.ts";
 import { type CursorSdkErrorKind, getCursorSdkErrorKind, tagCursorSdkError } from "./sdk.ts";
 
@@ -223,6 +224,12 @@ export function serializeWorkerError(
     const rawMessage = safeGetProperty(cause, "message");
     const rawStack = safeGetProperty(cause, "stack");
     const rawCode = safeGetProperty(cause, "code");
+    const normalizedCode =
+      typeof rawCode === "string"
+        ? rawCode
+        : typeof rawCode === "number" && rawName === "ConnectError"
+          ? connectErrorCodeToString(rawCode)
+          : undefined;
     const rawStatus = safeGetProperty(cause, "status");
     const rawCause = depth < MAX_ERROR_CAUSE_DEPTH ? safeGetProperty(cause, "cause") : undefined;
     let sdkErrorKind: CursorSdkErrorKind | undefined;
@@ -235,7 +242,7 @@ export function serializeWorkerError(
       name: typeof rawName === "string" && rawName.length > 0 ? rawName : "Error",
       message: typeof rawMessage === "string" ? rawMessage : safeErrorString(cause),
       ...(typeof rawStack === "string" ? { stack: rawStack } : {}),
-      ...(typeof rawCode === "string" ? { code: rawCode } : {}),
+      ...(normalizedCode === undefined ? {} : { code: normalizedCode }),
       ...(typeof rawStatus === "number" ? { status: rawStatus } : {}),
       ...(sdkErrorKind === undefined ? {} : { sdkErrorKind }),
       ...(rawCause === undefined ? {} : { cause: serializeWorkerError(rawCause, depth + 1, seen) }),

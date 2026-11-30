@@ -234,6 +234,66 @@ describe("CursorAgentSdkWorkerProtocol", () => {
     assert.isTrue(CursorAgentSdk.isCursorUsageLimitError(restoredResult.error));
     assert.equal(restoredResult.error?.message, "Quota exceeded");
 
+    const connectRateErr = Object.assign(new Error("[resource_exhausted] Error"), {
+      name: "ConnectError",
+      code: 8,
+    });
+    const restoredConnectRate = deserializeRunResult(
+      serializeRunResult({
+        id: "r2",
+        requestId: "req2",
+        status: "error",
+        model: { id: "gemini-4-carbon" },
+        durationMs: 1,
+        error: connectRateErr,
+      } as never),
+    );
+    assert.equal(Reflect.get(restoredConnectRate.error ?? {}, "code"), "resource_exhausted");
+    assert.isTrue(CursorAgentSdk.isCursorUsageLimitError(restoredConnectRate.error));
+
+    const bareBracketedRateErr = new Error("[resource_exhausted] Error");
+    assert.equal(CursorAgentSdk.extractCursorErrorCode(bareBracketedRateErr), "resource_exhausted");
+    assert.isTrue(CursorAgentSdk.isCursorUsageLimitError(bareBracketedRateErr));
+
+    const bareNoSuffixRateErr = new Error("[resource_exhausted]");
+    assert.isTrue(CursorAgentSdk.isCursorUsageLimitError(bareNoSuffixRateErr));
+    assert.include(
+      CursorAgentSdk.formatCursorRunErrorMessage(bareNoSuffixRateErr) ?? "",
+      "Click Resume",
+    );
+
+    const wrappedUnknownCodeErr = new Error("outer wrapper", {
+      cause: Object.assign(new Error("ConnectError: [resource_exhausted] stream budget exceeded"), {
+        code: "unknown",
+      }),
+    });
+    assert.equal(
+      CursorAgentSdk.extractCursorErrorCode(wrappedUnknownCodeErr),
+      "resource_exhausted",
+    );
+    assert.isTrue(CursorAgentSdk.isCursorUsageLimitError(wrappedUnknownCodeErr));
+
+    // Non-ConnectError numeric codes (e.g. child_process exit code 8 or 4) must NOT map to gRPC codes.
+    const childExit8 = Object.assign(new Error("Process exited with code 8"), { code: 8 });
+    const restoredExit8 = deserializeWorkerError(serializeWorkerError(childExit8));
+    assert.isUndefined(Reflect.get(restoredExit8, "code"));
+    assert.isUndefined(CursorAgentSdk.extractCursorErrorCode(childExit8));
+    assert.isFalse(CursorAgentSdk.isCursorUsageLimitError(childExit8));
+
+    const childExit4 = Object.assign(new Error("Process exited with code 4"), { code: 4 });
+    assert.isFalse(CursorAgentSdk.isCursorTransportError(childExit4));
+
+    const bareUnavailableErr = new Error("[unavailable] Error");
+    assert.equal(CursorAgentSdk.extractCursorErrorCode(bareUnavailableErr), "unavailable");
+    assert.isTrue(CursorAgentSdk.isCursorTransportError(bareUnavailableErr));
+    assert.isTrue(CursorAgentSdk.isCursorTransportError(new Error("[deadline_exceeded] Error")));
+    assert.isTrue(CursorAgentSdk.isCursorTransportError(new Error("[aborted] stream closed")));
+    assert.isFalse(
+      CursorAgentSdk.isCursorTransportError(
+        Object.assign(new Error("[aborted] cancelled"), { cause: { name: "AbortError" } }),
+      ),
+    );
+
     const abortInner = Object.assign(new Error("aborted"), { name: "AbortError" });
     const wrappedAbort = new Error("outer", { cause: abortInner });
     const restoredAbort = deserializeWorkerError(serializeWorkerError(wrappedAbort));
