@@ -103,3 +103,128 @@ describe("UsageLimitsPooled next refill", () => {
     await expect.element(screen.getByText(/^↻ \+\d+%$/)).not.toBeInTheDocument();
   });
 });
+
+describe("UsageLimitsPooled ACP Registry Devin pool", () => {
+  it("renders Devin name and USD-converted monthly ACU window", async () => {
+    const devin: ServerProvider = {
+      instanceId: ProviderInstanceId.make("acpRegistry_devin"),
+      driver: ProviderDriverKind.make("acpRegistry"),
+      displayName: "Devin",
+      enabled: true,
+      installed: true,
+      version: "3000.16.11",
+      status: "ready",
+      auth: {
+        status: "authenticated",
+        email: "dev@example.com",
+        label: "Cognition Platform (Enterprise)",
+      },
+      checkedAt,
+      models: [],
+      slashCommands: [],
+      skills: [],
+      usageLimits: {
+        checkedAt,
+        windows: [
+          {
+            id: "monthly_acu",
+            kind: "monthly",
+            label: "Monthly ($2.47 / $13,334)",
+            usedPercent: 1,
+            resetsAt: "2026-11-25T16:00:00.000Z",
+            windowDurationMins: 31 * 24 * 60,
+          },
+        ],
+      },
+    };
+    const presentations = new Map([
+      [
+        EnvironmentId.make("desk"),
+        {
+          entry: { target: { label: "Desk" } },
+          serverConfig: { providers: [devin] },
+        },
+      ],
+    ]);
+
+    await using screen = await render(
+      <UsageLimitsPooled presentations={presentations} now={Date.parse(checkedAt)} />,
+    );
+
+    await expect.element(screen.getByRole("heading", { name: "Devin" })).toBeVisible();
+    await expect.element(screen.getByText("Monthly ($2.47 / $13,334)")).toBeVisible();
+    await expect.element(screen.getByText("99%").first()).toBeVisible();
+  });
+
+  it("does not leak Devin's label onto a mixed ACP Registry pool", async () => {
+    const devin: ServerProvider = {
+      instanceId: ProviderInstanceId.make("acpRegistry_devin"),
+      driver: ProviderDriverKind.make("acpRegistry"),
+      displayName: "Devin",
+      iconUrl: "https://cdn.agentclientprotocol.com/registry/v1/latest/devin.svg",
+      enabled: true,
+      installed: true,
+      version: "3000.16.11",
+      status: "ready",
+      auth: { status: "authenticated", email: "dev@example.com" },
+      checkedAt,
+      models: [],
+      slashCommands: [],
+      skills: [],
+      usageLimits: {
+        checkedAt,
+        windows: [
+          {
+            id: "monthly_acu",
+            kind: "monthly",
+            label: "Monthly ($20.00 / $100)",
+            usedPercent: 20,
+            spentUsd: 20,
+            limitUsd: 100,
+          },
+        ],
+      },
+    };
+    const otherAcp: ServerProvider = {
+      instanceId: ProviderInstanceId.make("acpRegistry_other"),
+      driver: ProviderDriverKind.make("acpRegistry"),
+      displayName: "Other Agent",
+      enabled: true,
+      installed: true,
+      version: "1.0.0",
+      status: "ready",
+      auth: { status: "authenticated", email: "other@example.com" },
+      checkedAt,
+      models: [],
+      slashCommands: [],
+      skills: [],
+      usageLimits: {
+        checkedAt,
+        windows: [
+          {
+            id: "monthly_other",
+            kind: "monthly",
+            label: "Monthly",
+            usedPercent: 40,
+          },
+        ],
+      },
+    };
+    const presentations = new Map([
+      [
+        EnvironmentId.make("desk"),
+        {
+          entry: { target: { label: "Desk" } },
+          serverConfig: { providers: [devin, otherAcp] },
+        },
+      ],
+    ]);
+
+    await using screen = await render(
+      <UsageLimitsPooled presentations={presentations} now={Date.parse(checkedAt)} />,
+    );
+
+    await expect.element(screen.getByRole("heading", { name: "ACP Registry" })).toBeVisible();
+    await expect.element(screen.getByRole("heading", { name: "Devin" })).not.toBeInTheDocument();
+  });
+});

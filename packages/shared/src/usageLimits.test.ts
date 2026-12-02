@@ -21,6 +21,8 @@ import {
   collectLimitPools,
   elapsedShare,
   exhaustedUsageWindow,
+  isDevinLimitAccount,
+  isDevinLimitProvider,
   paceOf,
   paceRemainingPercent,
   usesChatGptSharing,
@@ -2030,6 +2032,214 @@ describe("ChatGPT sharing presentation", () => {
       usesChatGptSharing({
         ...codex,
         auth: { status: "unauthenticated", subscriptionSharing: true },
+      }),
+    ).toBe(false);
+  });
+});
+
+describe("Devin pooled USD limits and agent identity", () => {
+  it("weights multi-account Devin pools by limitUsd and aggregates pooled USD totals", () => {
+    const checkedAt = "2026-12-02T16:50:00.000Z";
+    const devinA = provider({
+      instanceId: ProviderInstanceId.make("acpRegistry_devin_a"),
+      driver: ProviderDriverKind.make("acpRegistry"),
+      displayName: "Devin",
+      auth: { status: "authenticated", email: "a@example.com" },
+      usageLimits: {
+        checkedAt,
+        windows: [
+          {
+            id: "monthly_acu",
+            kind: "monthly",
+            label: "Monthly ($20.00 / $100)",
+            usedPercent: 20,
+            spentUsd: 20,
+            limitUsd: 100,
+          },
+        ],
+      },
+    });
+    const devinB = provider({
+      instanceId: ProviderInstanceId.make("acpRegistry_devin_b"),
+      driver: ProviderDriverKind.make("acpRegistry"),
+      displayName: "Devin",
+      auth: { status: "authenticated", email: "b@example.com" },
+      usageLimits: {
+        checkedAt,
+        windows: [
+          {
+            id: "monthly_acu",
+            kind: "monthly",
+            label: "Monthly ($180 / $200)",
+            usedPercent: 90,
+            spentUsd: 180,
+            limitUsd: 200,
+          },
+        ],
+      },
+    });
+    const presentations = new Map([
+      [
+        EnvironmentId.make("mac"),
+        { entry: { target: { label: "Mac" } }, serverConfig: { providers: [devinA, devinB] } },
+      ],
+    ]);
+    const accounts = collectLimitAccounts(presentations);
+    const [pool] = collectLimitPools(accounts, Date.parse(checkedAt));
+    expect(pool?.windows[0]?.label).toBe("Monthly ($200 / $300)");
+    expect(pool?.windows[0]?.usedPercent).toBe(67);
+    expect(pool?.windows[0]?.remainingPercent).toBe(33);
+  });
+
+  it("deduplicates Mac and Omni Devin accounts in both orders and preserves email", () => {
+    const checkedAt = "2026-12-02T16:50:00.000Z";
+    const base = provider({
+      instanceId: ProviderInstanceId.make("acpRegistry_devin"),
+      driver: ProviderDriverKind.make("acpRegistry"),
+      acpRegistryAgentId: "devin",
+      displayName: "Devin",
+      auth: { status: "authenticated", workspaceId: "team-1" },
+      usageLimits: {
+        checkedAt,
+        credentialFingerprint: "stable-devin-user-hash",
+        windows: [
+          {
+            id: "monthly_acu",
+            kind: "monthly",
+            label: "Monthly ($25.00 / $100)",
+            usedPercent: 25,
+            spentUsd: 25,
+            limitUsd: 100,
+          },
+        ],
+      },
+    });
+    const macEntry: [
+      EnvironmentId,
+      {
+        readonly entry: { readonly target: { readonly label: string } };
+        readonly serverConfig: { readonly providers: readonly ServerProvider[] };
+      },
+    ] = [
+      EnvironmentId.make("mac"),
+      {
+        entry: { target: { label: "Mac" } },
+        serverConfig: {
+          providers: [{ ...base, auth: { ...base.auth, email: "dev@example.com" } }],
+        },
+      },
+    ];
+    const omniEntry: [
+      EnvironmentId,
+      {
+        readonly entry: { readonly target: { readonly label: string } };
+        readonly serverConfig: { readonly providers: readonly ServerProvider[] };
+      },
+    ] = [
+      EnvironmentId.make("omni"),
+      { entry: { target: { label: "Omni" } }, serverConfig: { providers: [base] } },
+    ];
+
+    const macFirst = collectLimitAccounts(new Map([macEntry, omniEntry]));
+    expect(macFirst).toHaveLength(1);
+    expect(macFirst[0]?.email).toBe("dev@example.com");
+    expect(macFirst[0]?.environments.map((e) => e.label)).toEqual(["Mac", "Omni"]);
+
+    const omniFirst = collectLimitAccounts(new Map([omniEntry, macEntry]));
+    expect(omniFirst).toHaveLength(1);
+    expect(omniFirst[0]?.email).toBe("dev@example.com");
+    expect(omniFirst[0]?.environments.map((e) => e.label)).toEqual(["Omni", "Mac"]);
+  });
+
+  it("does not advertise or report Devin limits on a Kimi ACP Registry thread", () => {
+    const checkedAt = "2026-12-02T16:50:00.000Z";
+    const devin = provider({
+      instanceId: ProviderInstanceId.make("acpRegistry_devin"),
+      driver: ProviderDriverKind.make("acpRegistry"),
+      acpRegistryAgentId: "devin",
+      displayName: "Devin",
+      auth: { status: "authenticated", email: "dev@example.com" },
+      usageLimits: {
+        checkedAt,
+        windows: [
+          {
+            id: "monthly_acu",
+            kind: "monthly",
+            label: "Monthly ($25.00 / $100)",
+            usedPercent: 25,
+            spentUsd: 25,
+            limitUsd: 100,
+          },
+        ],
+      },
+    });
+    const kimi = provider({
+      instanceId: ProviderInstanceId.make("acpRegistry_kimi"),
+      driver: ProviderDriverKind.make("acpRegistry"),
+      acpRegistryAgentId: "kimi-code",
+      displayName: "Kimi",
+      auth: { status: "authenticated" },
+      usageLimits: undefined,
+    });
+
+    const withCommands = withUsageLimitsCommands([devin, kimi], []);
+    expect(
+      withCommands
+        .find((p) => p.instanceId === devin.instanceId)
+        ?.slashCommands.some((c) => c.name === "usage-limits"),
+    ).toBe(true);
+    expect(
+      withCommands
+        .find((p) => p.instanceId === kimi.instanceId)
+        ?.slashCommands.some((c) => c.name === "usage-limits"),
+    ).toBe(false);
+
+    expect(
+      collectProviderUsageLimits(kimi.instanceId, [devin, kimi], [], Date.parse(checkedAt)),
+    ).toBeNull();
+    const devinReport = collectProviderUsageLimits(
+      devin.instanceId,
+      [devin, kimi],
+      [],
+      Date.parse(checkedAt),
+    );
+    expect(devinReport?.accounts).toHaveLength(1);
+    expect(devinReport?.accounts[0]?.email).toBe("dev@example.com");
+  });
+
+  it("distinguishes Devin from other ACP Registry agents, including local Devin with failed quota", () => {
+    const devin = provider({
+      driver: ProviderDriverKind.make("acpRegistry"),
+      iconUrl: "https://cdn.agentclientprotocol.com/registry/v1/latest/devin.svg",
+      usageLimits: { checkedAt: "2026-12-02T16:50:00.000Z", windows: [] },
+    });
+    const localDevinFailed = provider({
+      driver: ProviderDriverKind.make("acpRegistry"),
+      acpRegistryAgentId: "devin",
+      usageLimits: {
+        checkedAt: "2026-12-02T16:50:00.000Z",
+        windows: [],
+        unavailable: { reason: "probeFailed", message: "Devin could not read usage limits." },
+      },
+    });
+    const other = provider({
+      driver: ProviderDriverKind.make("acpRegistry"),
+      acpRegistryAgentId: "kimi-code",
+      iconUrl: "https://cdn.agentclientprotocol.com/registry/v1/latest/kimi.svg",
+      usageLimits: {
+        checkedAt: "2026-12-02T16:50:00.000Z",
+        windows: [{ id: "weekly", kind: "weekly", label: "Weekly", usedPercent: 10 }],
+      },
+    });
+    expect(isDevinLimitProvider(devin)).toBe(true);
+    expect(isDevinLimitProvider(localDevinFailed)).toBe(true);
+    expect(isDevinLimitProvider(other)).toBe(false);
+    expect(
+      isDevinLimitAccount({
+        driver: other.driver,
+        acpRegistryAgentId: other.acpRegistryAgentId,
+        iconUrl: other.iconUrl,
+        limits: other.usageLimits!,
       }),
     ).toBe(false);
   });

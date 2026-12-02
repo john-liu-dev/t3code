@@ -11,6 +11,7 @@ import {
 import { useAtomValue } from "@effect/atom-react";
 import { normalizeProviderAccentColor } from "@t3tools/client-runtime/state/provider-instance-display";
 import {
+  isDevinLimitProvider,
   type LimitPace,
   paceOf,
   paceRemainingPercent,
@@ -55,7 +56,10 @@ const PACE: Record<LimitPace, { readonly label: string; readonly icon: typeof Ga
   },
 };
 
-export function barColor(driver: ServerProvider["driver"]): string {
+export function barColor(driver: ServerProvider["driver"], isDevinPool = false): string {
+  if (driver === "acpRegistry") {
+    return isDevinPool ? PROVIDER_PRESENTATION.devin.color : "var(--foreground)";
+  }
   const presentation = Object.values(PROVIDER_PRESENTATION).find(
     (entry) => entry.driverKind === driver,
   );
@@ -397,15 +401,24 @@ export function UsageLimitsSection({
   readonly now: number;
 }) {
   const presentations = useAtomValue(environmentPresentations.presentationsWithProvidersAtom);
+  const hideDevin = hiddenProviders.has("devin");
   const hiddenDrivers = new Set<ServerProvider["driver"]>(
-    [...hiddenProviders].map((provider) => PROVIDER_PRESENTATION[provider].driverKind),
+    [...hiddenProviders]
+      .filter((provider) => provider !== "devin")
+      .map((provider) => PROVIDER_PRESENTATION[provider].driverKind),
   );
-  const isVisible = (driver: ServerProvider["driver"]) => !hiddenDrivers.has(driver);
+  const isDriverVisible = (driver: ServerProvider["driver"]) => !hiddenDrivers.has(driver);
+  const isProviderVisible = (provider: ServerProvider) =>
+    provider.driver === "acpRegistry"
+      ? !(hideDevin && isDevinLimitProvider(provider))
+      : isDriverVisible(provider.driver);
   const selected = new Map(
     [...presentations].flatMap(([id, presentation]) => {
       if (selectedEnvironmentIds !== null && !selectedEnvironmentIds.has(id)) return [];
       const config = presentation.serverConfig;
-      if (hiddenDrivers.size === 0 || config === null) return [[id, presentation] as const];
+      if ((hiddenDrivers.size === 0 && !hideDevin) || config === null) {
+        return [[id, presentation] as const];
+      }
       return [
         [
           id,
@@ -413,9 +426,11 @@ export function UsageLimitsSection({
             ...presentation,
             serverConfig: {
               ...config,
-              providers: config.providers.filter((provider) => isVisible(provider.driver)),
+              providers: config.providers.filter(isProviderVisible),
               usageLimitSources: config.usageLimitSources?.flatMap((source) => {
-                const accounts = source.accounts.filter((account) => isVisible(account.driver));
+                const accounts = source.accounts.filter((account) =>
+                  isDriverVisible(account.driver),
+                );
                 return accounts.length === 0 && source.accounts.length > 0
                   ? []
                   : [{ ...source, accounts }];

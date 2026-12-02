@@ -4456,4 +4456,95 @@ describe("UsageService", () => {
       );
     }),
   );
+
+  it.effect("reads Devin CLI sessions.db and converts ACU spend into USD buckets", () =>
+    Effect.gen(function* () {
+      const { settings, home } = yield* setup;
+      const devinCliDir = NodePath.join(home, ".local", "share", "devin", "cli");
+      const dbPath = NodePath.join(devinCliDir, "sessions.db");
+      yield* Effect.promise(async () => {
+        await NodeFSP.mkdir(devinCliDir, { recursive: true });
+        const db = new NodeSqlite.DatabaseSync(dbPath);
+        try {
+          db.exec(`
+            CREATE TABLE sessions (
+              id TEXT PRIMARY KEY,
+              working_directory TEXT NOT NULL,
+              backend_type TEXT NOT NULL,
+              model TEXT NOT NULL,
+              agent_mode TEXT NOT NULL,
+              created_at INTEGER NOT NULL,
+              last_activity_at INTEGER NOT NULL
+            );
+            CREATE TABLE message_nodes (
+              row_id INTEGER PRIMARY KEY AUTOINCREMENT,
+              session_id TEXT NOT NULL,
+              node_id INTEGER NOT NULL,
+              parent_node_id INTEGER,
+              chat_message TEXT NOT NULL,
+              created_at INTEGER NOT NULL
+            );
+          `);
+          const tsSec = Math.floor(Date.parse("2026-08-01T10:00:00Z") / 1000);
+          db.prepare(
+            "INSERT INTO sessions (id, working_directory, backend_type, model, agent_mode, created_at, last_activity_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+          ).run("devin-s1", "/repo", "local", "switchyard-stage-router", "code", tsSec, tsSec);
+          const msg = JSON.stringify({
+            role: "assistant",
+            content: "ok",
+            metadata: {
+              request_id: "devin-req-1",
+              created_at: "2026-08-01T10:00:10Z",
+              generation_model: "switchyard-stage-router",
+              metrics: {
+                input_tokens: 1000,
+                cache_read_tokens: 4000,
+                cache_creation_tokens: 500,
+                output_tokens: 200,
+              },
+              committed_acu_cost: 0.25,
+            },
+          });
+          db.prepare(
+            "INSERT INTO message_nodes (session_id, node_id, chat_message, created_at) VALUES (?, ?, ?, ?), (?, ?, ?, ?)",
+          ).run("devin-s1", 1, msg, tsSec + 10, "devin-s1", 2, msg, tsSec + 10);
+        } finally {
+          db.close();
+        }
+      });
+
+      const service = yield* UsageService.make.pipe(
+        Effect.provide(
+          layerService({
+            prefix: "usage-service-devin-test",
+            home,
+            settings: {
+              ...settings,
+              providerInstances: {
+                ...settings.providerInstances,
+                [ProviderInstanceId.make("acpRegistry_devin")]: {
+                  driver: ProviderDriverKind.make("acpRegistry"),
+                  config: { source: "registry", agentId: "devin" },
+                },
+              },
+            },
+          }),
+        ),
+      );
+      const summary = yield* service.readSummary(WINDOW);
+      const devinBuckets = summary.buckets.filter((bucket) => bucket.provider === "devin");
+      assert.strictEqual(devinBuckets.length, 1);
+      assert.strictEqual(devinBuckets[0]!.model, "switchyard-stage-router");
+      assert.strictEqual(devinBuckets[0]!.costSource, "providerReported");
+      assert.closeTo(devinBuckets[0]!.costUsd, 0.5, 1e-6);
+      assert.strictEqual(devinBuckets[0]!.totals.uncachedInputTokens, 1000);
+      assert.strictEqual(devinBuckets[0]!.totals.cachedInputTokens, 4000);
+      assert.strictEqual(devinBuckets[0]!.totals.cacheCreationTokens, 500);
+      assert.strictEqual(devinBuckets[0]!.totals.outputTokens, 200);
+      assert.strictEqual(devinBuckets[0]!.sessions, 1);
+      const devinSource = summary.sources.find((source) => source.fingerprint.provider === "devin");
+      assert.strictEqual(devinSource?.status, "ok");
+      assert.strictEqual(devinSource?.distinctSessions, 1);
+    }),
+  );
 });

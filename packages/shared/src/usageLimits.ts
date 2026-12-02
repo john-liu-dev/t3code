@@ -9,6 +9,7 @@ import {
   type ProviderConsumeResetCreditInput,
   type ServerProviderSlashCommand,
   isProviderAvailable,
+  officialAcpRegistryIconUrlForAgentId,
   PROVIDER_DISPLAY_NAMES,
   type ServerProvider,
   type ServerProviderUsageLimits,
@@ -147,6 +148,38 @@ function cursorUsageWindowRank(id: string): number {
   return rank < 0 ? CURSOR_USAGE_WINDOWS.length : rank;
 }
 
+const DEVIN_ACP_ICON_URL = officialAcpRegistryIconUrlForAgentId("devin");
+
+export function isDevinLimitProvider(
+  provider: Pick<ServerProvider, "driver" | "acpRegistryAgentId" | "iconUrl" | "usageLimits">,
+): boolean {
+  if (provider.driver !== "acpRegistry") return false;
+  if (provider.acpRegistryAgentId?.trim().toLowerCase() === "devin") return true;
+  if (provider.iconUrl && DEVIN_ACP_ICON_URL && provider.iconUrl === DEVIN_ACP_ICON_URL) {
+    return true;
+  }
+  return provider.usageLimits?.windows.some((window) => window.id === "monthly_acu") ?? false;
+}
+
+export function isDevinLimitAccount(
+  account: Pick<LimitAccount, "driver" | "acpRegistryAgentId" | "iconUrl" | "limits">,
+): boolean {
+  if (account.driver !== "acpRegistry") return false;
+  if (account.acpRegistryAgentId?.trim().toLowerCase() === "devin") return true;
+  if (account.iconUrl && DEVIN_ACP_ICON_URL && account.iconUrl === DEVIN_ACP_ICON_URL) {
+    return true;
+  }
+  return account.limits.windows.some((window) => window.id === "monthly_acu");
+}
+
+function formatCompactPoolUsd(amount: number): string {
+  if (!Number.isFinite(amount) || amount <= 0) return "$0";
+  if (amount >= 100) {
+    return `$${Math.round(amount).toLocaleString("en-US")}`;
+  }
+  return `$${amount.toFixed(2)}`;
+}
+
 export function providersWithLimits(
   providers: readonly ServerProvider[],
 ): readonly ServerProvider[] {
@@ -202,18 +235,6 @@ export function collectExternalUsageLinks(
   return [...links.values()];
 }
 
-function accountKey(
-  driver: ServerProvider["driver"],
-  email: string | undefined,
-  limits?: ServerProviderUsageLimits,
-): string | null {
-  const normalizedEmail = email?.trim().toLowerCase();
-  if (normalizedEmail) return `${driver}:${normalizedEmail}`;
-  return limits?.credentialFingerprint
-    ? `${driver}:credential:${limits.credentialFingerprint}`
-    : null;
-}
-
 interface AccountReport {
   readonly driver: ServerProvider["driver"];
   readonly email?: string | undefined;
@@ -230,15 +251,34 @@ const nativeReport = (provider: ServerProvider): AccountReport => ({
 
 // Include every enabled login, even unreadable workspaces.
 function accountKeyResolver(reports: Iterable<AccountReport>) {
+  const reportList = [...reports];
+  const emailByFingerprint = new Map<string, Set<string>>();
+  for (const report of reportList) {
+    const email = report.email?.trim().toLowerCase();
+    const fingerprint = report.usageLimits?.credentialFingerprint;
+    if (email && fingerprint) {
+      const fpKey = `${report.driver}:credential:${fingerprint}`;
+      emailByFingerprint.set(fpKey, (emailByFingerprint.get(fpKey) ?? new Set()).add(email));
+    }
+  }
+  const canonicalAccountKey = (report: AccountReport): string | null => {
+    const normalizedEmail = report.email?.trim().toLowerCase();
+    if (normalizedEmail) return `${report.driver}:${normalizedEmail}`;
+    const fingerprint = report.usageLimits?.credentialFingerprint;
+    if (!fingerprint) return null;
+    const fpKey = `${report.driver}:credential:${fingerprint}`;
+    const emails = emailByFingerprint.get(fpKey);
+    return emails && emails.size === 1 ? `${report.driver}:${[...emails][0]!}` : fpKey;
+  };
   const workspaces = new Map<string, Set<string>>();
-  for (const report of reports) {
-    const key = accountKey(report.driver, report.email, report.usageLimits);
+  for (const report of reportList) {
+    const key = canonicalAccountKey(report);
     if (key && report.workspaceId) {
       workspaces.set(key, (workspaces.get(key) ?? new Set()).add(report.workspaceId));
     }
   }
   return (report: AccountReport): string | null => {
-    const key = accountKey(report.driver, report.email, report.usageLimits);
+    const key = canonicalAccountKey(report);
     if (!key) return null;
     if (report.workspaceId) return `${key}:${report.workspaceId}`;
     const known = workspaces.get(key);
@@ -296,6 +336,8 @@ export interface LimitAccount {
   readonly email: string | undefined;
   readonly plan: string | undefined;
   readonly accentColor: string | undefined;
+  readonly iconUrl?: string | undefined;
+  readonly acpRegistryAgentId?: string | undefined;
   readonly environments: ReadonlyArray<{
     readonly environmentId: EnvironmentId;
     readonly label: string;
@@ -380,6 +422,7 @@ export function collectLimitAccounts(presentations: LimitPresentations): readonl
     const displayName = previous.displayName ?? next.displayName;
     accounts.set(key, {
       ...previous,
+      email: previous.email ?? next.email,
       displayName:
         hubEmail &&
         displayName?.toLowerCase() === PROVIDER_DISPLAY_NAMES[previous.driver]?.toLowerCase()
@@ -387,6 +430,8 @@ export function collectLimitAccounts(presentations: LimitPresentations): readonl
           : displayName,
       plan: planSources.get(key)?.plan ?? previous.plan ?? next.plan,
       accentColor: previous.accentColor ?? next.accentColor,
+      iconUrl: previous.iconUrl ?? next.iconUrl,
+      acpRegistryAgentId: previous.acpRegistryAgentId ?? next.acpRegistryAgentId,
       environments,
       sourceLabel: environments.length > 0 ? null : (previous.sourceLabel ?? next.sourceLabel),
       redeem:
@@ -412,6 +457,8 @@ export function collectLimitAccounts(presentations: LimitPresentations): readonl
         email: provider.auth.email,
         plan: provider.auth.label,
         accentColor: provider.accentColor,
+        iconUrl: provider.iconUrl,
+        acpRegistryAgentId: provider.acpRegistryAgentId,
         environments: [{ environmentId, label }],
         sourceLabel: null,
         redeem: { environmentId, input: { instanceId: provider.instanceId } },
@@ -694,11 +741,21 @@ function poolWindows(accounts: readonly LimitAccount[], now: number): readonly L
     const memberByAccount = new Map(members.map((member) => [member.account.key, member]));
     const first = members[0]!.window;
     const id = members[0]!.account.driver === "codex" ? key : first.id;
-    // One unknown plan makes the pool incomparable by plan, so every member then counts once.
+    // Prefer numeric USD limits when every member reports one; otherwise use plan multipliers.
+    const usdLimits = members.map((m) =>
+      typeof m.window.limitUsd === "number" &&
+      Number.isFinite(m.window.limitUsd) &&
+      m.window.limitUsd > 0
+        ? m.window.limitUsd
+        : undefined,
+    );
+    const hasAllUsdLimits = usdLimits.every((limit) => limit !== undefined);
     const capacities = members.map((m) => planCapacity(m.account, first.kind));
-    const weights = capacities.every((capacity) => capacity !== undefined)
-      ? capacities
-      : members.map(() => 1);
+    const weights = hasAllUsdLimits
+      ? usdLimits
+      : capacities.every((capacity) => capacity !== undefined)
+        ? capacities
+        : members.map(() => 1);
     const weightOf = new Map(members.map((m, index) => [m, weights[index]!]));
     const totalWeight = weights.reduce((sum, weight) => sum + weight, 0);
     // Sum in value order so reset order cannot change the rounded result.
@@ -706,6 +763,24 @@ function poolWindows(accounts: readonly LimitAccount[], now: number): readonly L
       compensatedSum(
         members.map((m) => m.window.usedPercent * weightOf.get(m)!).sort((a, b) => a - b),
       ) / totalWeight;
+    let poolLabel = first.label;
+    if (members.length > 1) {
+      const hasAnyUsdLimit = usdLimits.some((limit) => limit !== undefined);
+      const usdSpents = members.map((m) =>
+        typeof m.window.spentUsd === "number" &&
+        Number.isFinite(m.window.spentUsd) &&
+        m.window.spentUsd >= 0
+          ? m.window.spentUsd
+          : undefined,
+      );
+      if (hasAllUsdLimits && usdSpents.every((spent) => spent !== undefined)) {
+        const totalSpent = compensatedSum([...usdSpents].sort((a, b) => a - b));
+        const totalLimit = compensatedSum([...usdLimits].sort((a, b) => a - b));
+        poolLabel = `Monthly (${formatCompactPoolUsd(totalSpent)} / ${formatCompactPoolUsd(totalLimit)})`;
+      } else if (hasAnyUsdLimit) {
+        poolLabel = first.kind === "monthly" ? "Monthly" : first.label;
+      }
+    }
     // Judge pace only for windows with reset clocks; others add spend without elapsed time.
     const timed = members.flatMap((m) => {
       const share = elapsedShare(m.window, now);
@@ -738,7 +813,7 @@ function poolWindows(accounts: readonly LimitAccount[], now: number): readonly L
     return {
       id,
       kind: first.kind,
-      label: first.label,
+      label: poolLabel,
       members,
       columns: accounts.map(
         (account) => memberByAccount.get(account.key) ?? { account, window: null },
@@ -870,20 +945,44 @@ export function sameUsageLimitCommandCoverage(
   return before.size === after.size && [...before].every((driver) => after.has(driver));
 }
 
+function sameLimitFamily(
+  left: Pick<
+    ServerProvider,
+    "instanceId" | "driver" | "acpRegistryAgentId" | "iconUrl" | "usageLimits"
+  >,
+  right: Pick<
+    ServerProvider,
+    "instanceId" | "driver" | "acpRegistryAgentId" | "iconUrl" | "usageLimits"
+  >,
+): boolean {
+  if (left.driver !== right.driver) return false;
+  if (left.driver !== "acpRegistry") return true;
+  const leftAgent = left.acpRegistryAgentId?.trim().toLowerCase();
+  const rightAgent = right.acpRegistryAgentId?.trim().toLowerCase();
+  if (leftAgent || rightAgent) return leftAgent === rightAgent;
+  if (isDevinLimitProvider(left) || isDevinLimitProvider(right)) {
+    return isDevinLimitProvider(left) && isDevinLimitProvider(right);
+  }
+  return left.instanceId === right.instanceId;
+}
+
 /** Advertise on workspace catalogs too, which replace the global command list. */
 export function withUsageLimitsCommands(
   providers: readonly ServerProvider[],
   sources: UsageLimitSourceSnapshots,
 ): ServerProvider[] {
-  const supportedDrivers = new Set([
-    ...providersWithLimits(providers).map((provider) => provider.driver),
-    ...sources.flatMap((source) => source.accounts.map((account) => account.driver)),
-  ]);
+  const limitProviders = providersWithLimits(providers);
+  const supportedSourceDrivers = new Set(
+    sources.flatMap((source) => source.accounts.map((account) => account.driver)),
+  );
   const unreadableSource = sources.some(
     (source) => source.error !== undefined && source.accounts.length === 0,
   );
   return providers.map((provider) => {
-    if (!unreadableSource && !supportedDrivers.has(provider.driver)) return provider;
+    const supported =
+      limitProviders.some((candidate) => sameLimitFamily(candidate, provider)) ||
+      (provider.driver !== "acpRegistry" && supportedSourceDrivers.has(provider.driver));
+    if (!unreadableSource && !supported) return provider;
     const commands = (items: readonly ServerProviderSlashCommand[]) => [
       ...items.filter((command) => command.name !== USAGE_LIMITS_COMMAND.name),
       USAGE_LIMITS_COMMAND,
@@ -958,7 +1057,11 @@ export function collectProviderUsageLimits(
     shownHubs.flatMap((source) => source.accounts.filter(routes).map((account) => account.driver)),
   );
   if (drivers.size === 0) drivers.add(selected.driver);
-  if (![...drivers].some((driver) => hasProviderUsageLimits(driver, providers, sources))) {
+  const hasSupportedLimits =
+    selected.driver === "acpRegistry"
+      ? providersWithLimits(providers).some((candidate) => sameLimitFamily(candidate, selected))
+      : [...drivers].some((driver) => hasProviderUsageLimits(driver, providers, sources));
+  if (!hasSupportedLimits) {
     return null;
   }
   const resolveKey = accountKeyResolver([
@@ -977,6 +1080,7 @@ export function collectProviderUsageLimits(
   >();
   for (const provider of providersWithLimits(providers)) {
     if (!drivers.has(provider.driver) || !provider.usageLimits) continue;
+    if (provider.driver === "acpRegistry" && !sameLimitFamily(provider, selected)) continue;
     const accountKey = resolveKey(nativeReport(provider));
     if (routedKeys && (accountKey === null || !routedKeys.has(accountKey))) continue;
     const snapshot = { provider, limits: provider.usageLimits };

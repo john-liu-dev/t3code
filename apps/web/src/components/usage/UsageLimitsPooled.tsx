@@ -4,6 +4,7 @@ import {
   collectLimitAccounts,
   collectLimitPools,
   displayLimitWindows,
+  isDevinLimitAccount,
   type LimitAccount,
   type LimitPool,
   type LimitPoolMember,
@@ -93,6 +94,7 @@ function AccountAvatar({
           String(account.driver)
         }
         accentColor={account.accentColor}
+        acpRegistryIconUrl={account.iconUrl}
         showBadge={Boolean(account.displayName)}
         indicatorBackground="var(--popover)"
         className={cn("size-5", className)}
@@ -644,9 +646,35 @@ function PoolWindowCard({
   );
 }
 
+function resolvePoolIdentity(pool: LimitPool): {
+  readonly label: string;
+  readonly iconUrl?: string | undefined;
+  readonly isDevinPool: boolean;
+} {
+  const fallback = providerClients.get(pool.driver)?.label ?? String(pool.driver);
+  if (pool.driver !== "acpRegistry" || pool.accounts.length === 0) {
+    return { label: fallback, isDevinPool: false };
+  }
+  const names = pool.accounts.map((account) => account.displayName?.trim() || null);
+  const icons = pool.accounts.map((account) => account.iconUrl?.trim() || null);
+  const sharedName =
+    names.every((name): name is string => name !== null) && new Set(names).size === 1
+      ? names[0]!
+      : fallback;
+  const sharedIcon =
+    icons.every((url): url is string => url !== null) && new Set(icons).size === 1
+      ? icons[0]!
+      : undefined;
+  return {
+    label: sharedName,
+    iconUrl: sharedIcon,
+    isDevinPool: pool.accounts.every(isDevinLimitAccount),
+  };
+}
+
 function PoolSection({ pool, now }: { readonly pool: LimitPool; readonly now: number }) {
-  const color = barColor(pool.driver);
-  const label = providerClients.get(pool.driver)?.label ?? String(pool.driver);
+  const { label, iconUrl, isDevinPool } = resolvePoolIdentity(pool);
+  const color = barColor(pool.driver, isDevinPool);
   const windows = displayLimitWindows(pool);
   const m = useMessages();
   return (
@@ -655,6 +683,7 @@ function PoolSection({ pool, now }: { readonly pool: LimitPool; readonly now: nu
         <ProviderInstanceIcon
           driverKind={pool.driver}
           displayName={label}
+          acpRegistryIconUrl={iconUrl}
           indicatorBackground="var(--background)"
           className="size-5"
           iconClassName="size-4 text-foreground/80"

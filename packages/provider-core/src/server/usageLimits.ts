@@ -106,7 +106,9 @@ function usageWindowEquals(a: ServerProviderUsageWindow, b: ServerProviderUsageW
         a.providerIds.length === b.providerIds.length &&
         a.providerIds.every((id, index) => id === b.providerIds?.[index]))) &&
     a.resetsAt === b.resetsAt &&
-    a.windowDurationMins === b.windowDurationMins
+    a.windowDurationMins === b.windowDurationMins &&
+    a.spentUsd === b.spentUsd &&
+    a.limitUsd === b.limitUsd
   );
 }
 
@@ -115,10 +117,20 @@ export function resolveUsageLimitsAfterProbe(input: {
   readonly probed: ServerProviderUsageLimits | undefined;
 }): ServerProviderUsageLimits | undefined {
   const { published, probed } = input;
-  if (probed?.unavailable?.reason === "probeFailed" && published && !published.unavailable) {
+  const sameCredential =
+    probed?.credentialFingerprint === undefined ||
+    published?.credentialFingerprint === undefined ||
+    probed.credentialFingerprint === published.credentialFingerprint;
+  if (
+    sameCredential &&
+    probed?.unavailable?.reason === "probeFailed" &&
+    published &&
+    !published.unavailable
+  ) {
     return published;
   }
   if (
+    sameCredential &&
     published &&
     probed &&
     !published.unavailable &&

@@ -8,6 +8,7 @@ import {
   collectLimitAccounts,
   collectLimitPools,
   displayLimitWindows,
+  isDevinLimitAccount,
   paceRemainingPercent,
   remainingPercent,
   type LimitAccount,
@@ -526,14 +527,36 @@ export function UsageLimitsSection({
       ))}
       {pools.map((pool) => {
         const windows = displayLimitWindows(pool);
+        const fallbackLabel = providerClients.get(pool.driver)?.label ?? pool.driver;
+        const isAcp = pool.driver === "acpRegistry" && pool.accounts.length > 0;
+        const acpNames = isAcp
+          ? pool.accounts.map((account) => account.displayName?.trim() || null)
+          : null;
+        const acpIcons = isAcp
+          ? pool.accounts.map((account) => account.iconUrl?.trim() || null)
+          : null;
+        const poolLabel =
+          acpNames &&
+          acpNames.every((name): name is string => name !== null) &&
+          new Set(acpNames).size === 1
+            ? acpNames[0]!
+            : fallbackLabel;
+        const poolIconUrl =
+          acpIcons &&
+          acpIcons.every((url): url is string => url !== null) &&
+          new Set(acpIcons).size === 1
+            ? acpIcons[0]!
+            : undefined;
+        const isDevinPool = isAcp && pool.accounts.every(isDevinLimitAccount);
+        const poolColor = isDevinPool
+          ? colors.devin
+          : colors[usageProviderKind(pool.driver) ?? "codex"];
         return (
           <Fragment key={pool.driver}>
             <View className="gap-3">
               <View className="flex-row items-center gap-2 px-1">
-                <ProviderIcon provider={pool.driver} size={18} />
-                <Text className="text-base font-t3-medium text-foreground">
-                  {providerClients.get(pool.driver)?.label ?? pool.driver}
-                </Text>
+                <ProviderIcon provider={pool.driver} iconUrl={poolIconUrl} size={18} />
+                <Text className="text-base font-t3-medium text-foreground">{poolLabel}</Text>
               </View>
               {windows.map((window) => {
                 const details =
@@ -544,7 +567,7 @@ export function UsageLimitsSection({
                   <PoolWindowCard
                     key={`${window.kind}:${window.id}`}
                     pool={window}
-                    color={colors[usageProviderKind(pool.driver) ?? "codex"]}
+                    color={poolColor}
                     now={now}
                     environmentIds={
                       selectedEnvironmentIds === null ? null : [...selectedEnvironmentIds]
@@ -653,7 +676,7 @@ export function UsageLimitAccountScreen({ route }: AccountScreenProps) {
           <>
             <View className="gap-2">
               <View className="flex-row items-center gap-2">
-                <ProviderIcon provider={account.driver} size={24} />
+                <ProviderIcon provider={account.driver} iconUrl={account.iconUrl} size={24} />
                 <Text className="flex-1 text-xl font-t3-bold text-foreground">
                   {account.displayName ??
                     providerClients.get(account.driver)?.label ??

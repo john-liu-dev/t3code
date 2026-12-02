@@ -1030,4 +1030,60 @@ describe("makeManagedServerProvider", () => {
       }),
     ).pipe(Effect.provide(layerAlwaysRunTest)),
   );
+
+  it.effect(
+    "preserves live usage updates when a delayed version-only enrichment carries forward its initial failed probe unchanged",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const releaseEnrichment = yield* Deferred.make<void>();
+          const enrichmentDone = yield* Deferred.make<void>();
+          const failedLimits = {
+            checkedAt: "2026-04-10T00:00:01.000Z",
+            windows: [],
+            unavailable: { reason: "probeFailed" as const, message: "Usage probe timed out." },
+          };
+          const provider = yield* makeManagedServerProvider<TestSettings>({
+            resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+            getSettings: Effect.succeed({ enabled: true }),
+            streamSettings: Stream.empty,
+            haveSettingsChanged: (previous, next) => previous.enabled !== next.enabled,
+            initialSnapshot: () => Effect.succeed(initialSnapshot),
+            checkProvider: Effect.succeed({
+              ...refreshedSnapshot,
+              usageLimits: failedLimits,
+            } satisfies ServerProvider),
+            enrichSnapshot: ({ snapshot, publishSnapshot }) =>
+              Deferred.await(releaseEnrichment).pipe(
+                Effect.andThen(publishSnapshot({ ...snapshot, version: "2.0.0" })),
+                Effect.andThen(Deferred.succeed(enrichmentDone, undefined)),
+              ),
+            refreshInterval: "1 hour",
+          });
+          yield* Stream.take(provider.streamChanges, 1).pipe(Stream.runDrain);
+
+          const weekly = {
+            id: "seven_day",
+            kind: "weekly",
+            label: "Weekly",
+            usedPercent: 20,
+          } as const;
+          yield* provider.applyUsageLimits({
+            checkedAt: "2026-04-10T00:00:02.000Z",
+            windows: [weekly],
+          });
+
+          yield* Deferred.succeed(releaseEnrichment, undefined);
+          yield* Deferred.await(enrichmentDone);
+
+          const final = yield* provider.getSnapshot;
+          assert.strictEqual(final.version, "2.0.0");
+          assert.deepStrictEqual(final.usageLimits, {
+            checkedAt: "2026-04-10T00:00:02.000Z",
+            windows: [weekly],
+            unavailable: failedLimits.unavailable,
+          });
+        }),
+      ).pipe(Effect.provide(layerAlwaysRunTest)),
+  );
 });

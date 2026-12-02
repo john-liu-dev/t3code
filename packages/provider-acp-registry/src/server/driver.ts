@@ -24,6 +24,7 @@ import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
+import * as HttpClient from "effect/http/HttpClient";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
@@ -31,6 +32,7 @@ import { AcpRegistryAdapterV2Driver, type AcpRegistryAdapterV2DriverEnv } from "
 import { makeAcpRegistryTextGeneration } from "./textGeneration.ts";
 import { ProviderDriverError } from "@t3tools/provider-core/server/errors";
 import { makeManagedServerProvider } from "@t3tools/provider-core/server/managedProvider";
+import { makeUnavailableUsageLimits } from "@t3tools/provider-core/server/usageLimits";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import {
   defaultProviderContinuationIdentity,
@@ -71,6 +73,8 @@ import {
   makeAcpRegistryLearnedModelOptionsStore,
   withAcpRegistryLearnedModelOptions,
 } from "./learnedModelOptions.ts";
+import { devinUsageReader, isDevinAcpSettings, type DevinUsageReaderEnv } from "./devinUsage.ts";
+import { readDevinUsageLimits, type DevinUsageLimitsResult } from "./devinUsageLimits.ts";
 
 const DRIVER_KIND = ProviderDriverKind.make("acpRegistry");
 const decodeSettings = Schema.decodeSync(AcpRegistrySettings);
@@ -288,12 +292,19 @@ function baseSnapshot(
       ? null
       : (resolveOfficialAcpRegistryIconUrl(input.probe?.probe.icon) ??
         officialAcpRegistryIconUrlForAgentId(input.settings.agentId));
+  const acpRegistryAgentId =
+    input.settings.source === "local"
+      ? isDevinAcpSettings(input.settings)
+        ? "devin"
+        : undefined
+      : input.settings.agentId.trim() || undefined;
   return {
     instanceId: input.instanceId,
     driver: DRIVER_KIND,
     ...(input.displayName ? { displayName: input.displayName } : {}),
     ...(input.accentColor ? { accentColor: input.accentColor } : {}),
     ...(iconUrl ? { iconUrl } : {}),
+    ...(acpRegistryAgentId ? { acpRegistryAgentId } : {}),
     continuation: { groupKey: input.continuationKey },
     enabled: input.settings.enabled,
     installed: input.installed,
@@ -612,7 +623,56 @@ export type AcpRegistryDriverEnv =
   | Digest.Digest
   | ProviderHost.ProviderHost;
 
-export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryDriverEnv> = {
+function applyDevinUsageStatus(
+  provider: ServerProvider,
+  devinUsage: DevinUsageLimitsResult | null,
+): ServerProvider {
+  if (devinUsage === null || !provider.enabled || !provider.installed) {
+    return provider;
+  }
+  if (devinUsage.authCleared || provider.auth.status === "unauthenticated") {
+    const {
+      email: _clearedEmail,
+      workspaceId: _clearedWorkspaceId,
+      ...withoutAccountIds
+    } = provider.auth;
+    // Preserve the advertised sign-in method name when unauthenticated.
+    const nextAuth: ServerProvider["auth"] =
+      provider.auth.status === "unauthenticated"
+        ? withoutAccountIds
+        : (({ label: _clearedLabel, ...rest }) => rest)(withoutAccountIds);
+    return {
+      ...provider,
+      auth: nextAuth,
+      usageLimits: devinUsage.usageLimits,
+    };
+  }
+  // Always replace prior Devin-sourced identity fields so rotating to an account
+  // that omits optional fields cannot keep the previous account's email/plan/workspace.
+  const {
+    email: _previousEmail,
+    label: _previousLabel,
+    workspaceId: _previousWorkspaceId,
+    ...restAuth
+  } = provider.auth;
+  const nextAuth: ServerProvider["auth"] = {
+    ...restAuth,
+    ...(devinUsage.email ? { email: devinUsage.email } : {}),
+    ...(devinUsage.plan ? { label: devinUsage.plan } : {}),
+    ...(devinUsage.workspaceId ? { workspaceId: devinUsage.workspaceId } : {}),
+  };
+  return {
+    ...provider,
+    auth: nextAuth,
+    usageLimits: devinUsage.usageLimits,
+  };
+}
+
+export const AcpRegistryDriver: ProviderDriver<
+  AcpRegistrySettings,
+  AcpRegistryDriverEnv,
+  DevinUsageReaderEnv
+> = {
   driverKind: DRIVER_KIND,
   metadata: {
     displayName: "ACP Registry",
@@ -622,6 +682,7 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
   },
   configSchema: AcpRegistrySettings,
   defaultConfig: () => decodeSettings({}),
+  usage: devinUsageReader,
   create: Effect.fn("AcpRegistryDriver.create")(function* ({
     instanceId,
     displayName,
@@ -648,6 +709,7 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const hostEnvironment = yield* HostProcess.Environment;
+    const httpClient = yield* Effect.serviceOption(HttpClient.HttpClient);
     const host = yield* ProviderHost.ProviderHost;
     const continuationIdentity = defaultProviderContinuationIdentity({
       driverKind: DRIVER_KIND,
@@ -719,6 +781,47 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
     const lastObservedLiveRevision = yield* Ref.make(0);
     // Retains the last settled catalog so readiness stays populated after a probe clears live state.
     const lastAcceptedCatalog = yield* Ref.make<ReadonlyArray<ServerProviderModel> | null>(null);
+    const isDevinInstance = isDevinAcpSettings(effectiveConfig);
+    const devinAuthGeneration = yield* Ref.make(0);
+    const lastDevinUsage = yield* Ref.make<DevinUsageLimitsResult | null>(null);
+    const clearDevinUsageState = Effect.gen(function* () {
+      yield* Ref.update(devinAuthGeneration, (generation) => generation + 1);
+      if (!isDevinInstance) return;
+      const checkedAt = DateTime.formatIso(yield* DateTime.now);
+      yield* Ref.set(lastDevinUsage, {
+        usageLimits: makeUnavailableUsageLimits({ checkedAt, reason: "unsupported" }),
+        authCleared: true,
+      });
+    });
+    const fetchDevinUsageLimits =
+      isDevinInstance && Option.isSome(httpClient)
+        ? readDevinUsageLimits(processEnvironment).pipe(
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+            Effect.provideService(Path.Path, path),
+            Effect.provideService(HttpClient.HttpClient, httpClient.value),
+          )
+        : undefined;
+    const rememberDevinUsage = Effect.fn("AcpRegistryDriver.rememberDevinUsage")(function* (
+      next: DevinUsageLimitsResult,
+      expectedGeneration: number,
+    ) {
+      if ((yield* Ref.get(devinAuthGeneration)) !== expectedGeneration) return false;
+      yield* Ref.update(lastDevinUsage, (previous) => {
+        if (next.authCleared) return next;
+        if (
+          previous !== null &&
+          !previous.authCleared &&
+          previous.usageLimits.windows.length > 0 &&
+          next.usageLimits.unavailable?.reason === "probeFailed" &&
+          previous.tokenFingerprint !== undefined &&
+          previous.tokenFingerprint === next.tokenFingerprint
+        ) {
+          return previous;
+        }
+        return next;
+      });
+      return true;
+    });
     const observeLiveRevision = (revision: number) =>
       Ref.update(lastObservedLiveRevision, (current) => Math.max(current, revision));
     const isSyntheticDefaultOnly = (models: ReadonlyArray<ServerProviderModel>) => {
@@ -732,6 +835,7 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
       if (input.auth.status === "unauthenticated") {
         yield* confirmedAuthentication.set(false);
         yield* Ref.set(lastAcceptedCatalog, null);
+        yield* clearDevinUsageState;
       }
       if (input.installed) yield* learnedModelOptions.setVersion(input.version);
       const provider =
@@ -759,8 +863,9 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
         }
         return withAcpRegistryLearnedModelOptions(candidate, learned);
       });
+      const devinUsage = yield* Ref.get(lastDevinUsage);
       if (Option.isNone(runtimeCoordinator)) {
-        return yield* withAcceptedFallback(provider);
+        return applyDevinUsageStatus(yield* withAcceptedFallback(provider), devinUsage);
       }
       const coordinator = runtimeCoordinator.value;
       const withCommands = applyAcpRegistryAvailableCommands(
@@ -773,9 +878,12 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
       const withConfiguration = Option.isSome(liveSnapshot.configuration)
         ? yield* applyLiveConfiguration(base, liveSnapshot.configuration.value)
         : base;
-      return applyAcpRegistryUrlAuthAction(
-        withConfiguration,
-        yield* coordinator.getUrlAuthAction(instanceId),
+      return applyDevinUsageStatus(
+        applyAcpRegistryUrlAuthAction(
+          withConfiguration,
+          yield* coordinator.getUrlAuthAction(instanceId),
+        ),
+        devinUsage,
       );
     });
     // A local executable's version comes only from probing it, so readiness checks reuse the last report.
@@ -1083,7 +1191,30 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
             }),
           ),
         );
-        if (Option.isNone(runtimeCoordinator)) return yield* publishEnrichment;
+        const publishDevinLimits =
+          fetchDevinUsageLimits === undefined
+            ? Effect.void
+            : Effect.gen(function* () {
+                const startGen = yield* Ref.get(devinAuthGeneration);
+                const next = yield* fetchDevinUsageLimits;
+                yield* liveSnapshotSemaphore.withPermit(
+                  Effect.gen(function* () {
+                    const accepted = yield* rememberDevinUsage(next, startGen);
+                    if (!accepted) return;
+                    const [current, saved] = yield* Effect.all([
+                      getSnapshot,
+                      Ref.get(lastDevinUsage),
+                    ]);
+                    yield* publishSnapshot(applyDevinUsageStatus(current, saved));
+                  }),
+                );
+              });
+        if (Option.isNone(runtimeCoordinator)) {
+          return yield* Effect.all([publishEnrichment, publishDevinLimits], {
+            concurrency: "unbounded",
+            discard: true,
+          });
+        }
 
         const publishLiveCommands = runtimeCoordinator.value.watchAvailableCommands(
           instanceId,
@@ -1153,7 +1284,13 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
             ),
         );
         yield* Effect.all(
-          [publishEnrichment, publishLiveCommands, publishLiveConfiguration, publishUrlAuthAction],
+          [
+            publishEnrichment,
+            publishDevinLimits,
+            publishLiveCommands,
+            publishLiveConfiguration,
+            publishUrlAuthAction,
+          ],
           {
             concurrency: "unbounded",
             discard: true,
@@ -1206,7 +1343,13 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
           .set(authenticated)
           .pipe(
             Effect.andThen(authenticated ? Effect.void : clearLiveState),
-            Effect.andThen(liveSnapshotSemaphore.withPermit(invalidateEnrichmentCache)),
+            Effect.andThen(
+              liveSnapshotSemaphore.withPermit(
+                invalidateEnrichmentCache.pipe(
+                  Effect.andThen(authenticated ? Effect.void : clearDevinUsageState),
+                ),
+              ),
+            ),
             Effect.andThen(snapshot.refresh),
             Effect.asVoid,
           ),
@@ -1220,7 +1363,11 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
       invalidate: (controller.invalidate ?? Effect.void).pipe(
         Effect.andThen(confirmedAuthentication.set(false)),
         Effect.andThen(clearLiveState),
-        Effect.andThen(liveSnapshotSemaphore.withPermit(invalidateEnrichmentCache)),
+        Effect.andThen(
+          liveSnapshotSemaphore.withPermit(
+            invalidateEnrichmentCache.pipe(Effect.andThen(clearDevinUsageState)),
+          ),
+        ),
         Effect.andThen(snapshot.refresh),
         Effect.asVoid,
       ),
@@ -1348,6 +1495,7 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
               liveSnapshotSemaphore.withPermit(
                 invalidateEnrichmentCache.pipe(
                   Effect.andThen(Ref.set(lastAcceptedCatalog, null)),
+                  Effect.andThen(clearDevinUsageState),
                   Effect.andThen(clearLearnedModels),
                   Effect.andThen(
                     Option.isSome(runtimeCoordinator)
